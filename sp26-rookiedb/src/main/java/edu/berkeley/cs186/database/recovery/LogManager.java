@@ -72,6 +72,10 @@ public class LogManager implements Iterable<LogRecord>, AutoCloseable {
 
     /**
      * Appends a log record to the log.
+     * 它把 Java 对象序列化成二进制。
+     * 它向 Buffer Manager 申请页面来存日志（证明了日志也是一页一页管理的）。
+     * 它通过 “页号 + 偏移量” 算出了唯一的 LSN。
+     * 它做好了线程同步（synchronized）和内存锁定（pin/unpin）。
      * @param record log record to append to the log
      * @return LSN of new log record
      */
@@ -130,6 +134,9 @@ public class LogManager implements Iterable<LogRecord>, AutoCloseable {
      * Flushes the log to at least the specified record,
      * essentially flushing up to and including the page
      * that contains the record specified by the LSN.
+     * 查 LSN 找页号：算出目标 LSN 落在哪个 Page 上。
+     * 顺藤摸瓜去刷盘：遍历还没刷盘的日志页，只要页号没超过目标，统统调用 page.flush() 写入磁盘，并从待办队列中移除。
+     * 更新进度：更新 flushedLSN，宣告这部分日志彻底安全
      * @param LSN LSN up to which the log should be flushed
      */
     public synchronized void flushToLSN(long LSN) {
@@ -221,6 +228,10 @@ public class LogManager implements Iterable<LogRecord>, AutoCloseable {
         }
     }
 
+    /**
+     * 在一个单独的日志页（Log Page）内部，像读小说一样，从指定的起始位置开始，
+     * 把里面紧凑排列的一条条 LogRecord（日志记录）逐条读取出来
+     */
     private class LogPageIterator extends IndexBacktrackingIterator<LogRecord> {
         private Page logPage;
         private int startIndex;

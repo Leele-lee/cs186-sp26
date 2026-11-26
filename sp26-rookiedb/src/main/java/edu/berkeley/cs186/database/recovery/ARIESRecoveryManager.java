@@ -93,7 +93,25 @@ public class ARIESRecoveryManager implements RecoveryManager {
     @Override
     public long commit(long transNum) {
         // TODO(proj5): implement
-        return -1L;
+        TransactionTableEntry transactionEntry = transactionTable.get(transNum);
+        assert (transactionEntry != null);
+
+        long prevLSN = transactionEntry.lastLSN;
+        LogRecord record = new CommitTransactionLogRecord(transNum, prevLSN);
+        long LSN = logManager.appendToLog(record);
+
+        // update lastLSN
+        transactionEntry.lastLSN = LSN;
+
+        // update transaction table and transaction status
+        Transaction transx = transactionEntry.transaction;
+        assert(transx.getStatus() == Transaction.Status.RUNNING);
+        transx.setStatus(Transaction.Status.COMMITTING);
+
+        // flush log
+        logManager.flushToLSN(LSN);
+
+        return LSN;
     }
 
     /**
@@ -432,6 +450,12 @@ public class ARIESRecoveryManager implements RecoveryManager {
         this.logManager.flushToLSN(LSN);
     }
 
+    /**
+     * 当某个页（pageNum）变脏（被修改）时，调用这个方法把它登记到 DPT（Dirty Page Table） 中，
+     * 并记录对应的 LSN（这个 LSN 在 DPT 里通常被称为 recLSN）。
+     * @param pageNum
+     * @param LSN
+     */
     @Override
     public void dirtyPage(long pageNum, long LSN) {
         dirtyPageTable.putIfAbsent(pageNum, LSN);
@@ -481,9 +505,9 @@ public class ARIESRecoveryManager implements RecoveryManager {
      * - update the transaction table
      *
      * If the log record is page-related (getPageNum is present), update the dpt
-     *   - update/undoupdate page will dirty pages
-     *   - free/undoalloc page always flush changes to disk
-     *   - no action needed for alloc/undofree page
+     *   - update/undoupdate page will dirty pages -> 要加入/更新 DPT
+     *   - free/undoalloc page always flush changes to disk -> 说明页变干净了，从 DPT 中移除
+     *   - no action needed for alloc/undofree page -> 不需要对 DPT 做操作
      *
      * If the log record is for a change in transaction status:
      * - update transaction status to COMMITTING/RECOVERY_ABORTING/COMPLETE
@@ -508,6 +532,19 @@ public class ARIESRecoveryManager implements RecoveryManager {
      *  - if RUNNING: change status to RECOVERY_ABORTING, and append an abort
      *    record
      *  - if RECOVERY_ABORTING: no action needed
+     *
+     *  estartAnalysis() 的本质就是：
+     *  从最近的 Checkpoint 出发
+     * →
+     *  顺着日志往前看
+     * →
+     *  一路更新 DPT 和事务表
+     * →
+     *  遇到 Checkpoint 快照就合并
+     * →
+     *  扫到头后，把没提交的标记为 Abort（Loser），把快提交的帮它 Commit
+     * →
+     *  收工！
      */
     void restartAnalysis() {
         // Read master record
