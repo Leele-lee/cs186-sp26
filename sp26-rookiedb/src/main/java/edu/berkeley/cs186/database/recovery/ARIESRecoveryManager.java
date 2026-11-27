@@ -7,6 +7,7 @@ import edu.berkeley.cs186.database.io.DiskSpaceManager;
 import edu.berkeley.cs186.database.memory.BufferManager;
 import edu.berkeley.cs186.database.memory.Page;
 import edu.berkeley.cs186.database.recovery.records.*;
+import jdk.jpackage.internal.Log;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -127,7 +128,23 @@ public class ARIESRecoveryManager implements RecoveryManager {
     @Override
     public long abort(long transNum) {
         // TODO(proj5): implement
-        return -1L;
+        TransactionTableEntry transactionEntry = transactionTable.get(transNum);
+        assert (transactionEntry != null);
+
+        long prevLSN = transactionEntry.lastLSN;
+        LogRecord record = new AbortTransactionLogRecord(transNum, prevLSN);
+        long LSN = logManager.appendToLog(record);
+
+        transactionEntry.lastLSN = LSN;
+
+        Transaction transx = transactionEntry.transaction;
+        assert(transx.getStatus() == Transaction.Status.RUNNING);
+
+        transx.setStatus(Transaction.Status.ABORTING);
+
+        //logManager.flushToLSN(LSN);
+
+        return LSN;
     }
 
     /**
@@ -145,6 +162,11 @@ public class ARIESRecoveryManager implements RecoveryManager {
     @Override
     public long end(long transNum) {
         // TODO(proj5): implement
+        // 1.
+        // 2.
+        // 3.
+        // 4.
+
         return -1L;
     }
 
@@ -173,6 +195,25 @@ public class ARIESRecoveryManager implements RecoveryManager {
         // back from the next record that hasn't yet been undone.
         long currentLSN = lastRecord.getUndoNextLSN().orElse(lastRecordLSN);
         // TODO(proj5) implement the rollback logic described above
+        // while loop until to a LSN(not including)
+        while (currentLSN > LSN) {
+            // 1. check current log is undoable or not
+            LogRecord currentLog = logManager.fetchLogRecord(currentLSN);
+            if (!currentLog.isUndoable()) {
+                currentLSN = currentLog.getPrevLSN().orElse(-1L);
+                continue;
+            }
+            // 2. if undoable, get CLR by calling undo on the record
+            LogRecord clr = currentLog.undo(transactionEntry.lastLSN);
+            // 3. append the CLR
+            // 4. update transaction table's lastLSN
+            transactionEntry.lastLSN = logManager.appendToLog(clr);
+            // 5.call redo on the CLR to perform the undo
+            clr.redo(this, diskSpaceManager, bufferManager);
+
+            currentLSN = currentLog.getUndoNextLSN().orElse(currentLog.getPrevLSN().orElse(-1L));
+        }
+
     }
 
     /**
