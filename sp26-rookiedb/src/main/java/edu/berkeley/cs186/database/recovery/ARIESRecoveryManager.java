@@ -7,7 +7,7 @@ import edu.berkeley.cs186.database.io.DiskSpaceManager;
 import edu.berkeley.cs186.database.memory.BufferManager;
 import edu.berkeley.cs186.database.memory.Page;
 import edu.berkeley.cs186.database.recovery.records.*;
-import jdk.jpackage.internal.Log;
+//import jdk.jpackage.internal.Log;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -128,15 +128,19 @@ public class ARIESRecoveryManager implements RecoveryManager {
     @Override
     public long abort(long transNum) {
         // TODO(proj5): implement
+        // get the transaction entry from transaction table
         TransactionTableEntry transactionEntry = transactionTable.get(transNum);
         assert (transactionEntry != null);
 
+        // build abort log record and append it
         long prevLSN = transactionEntry.lastLSN;
         LogRecord record = new AbortTransactionLogRecord(transNum, prevLSN);
         long LSN = logManager.appendToLog(record);
 
+        // update lastLSN to new record LSN
         transactionEntry.lastLSN = LSN;
 
+        // update transaction's status from running to aborting
         Transaction transx = transactionEntry.transaction;
         assert(transx.getStatus() == Transaction.Status.RUNNING);
 
@@ -162,12 +166,35 @@ public class ARIESRecoveryManager implements RecoveryManager {
     @Override
     public long end(long transNum) {
         // TODO(proj5): implement
-        // 1.
-        // 2.
-        // 3.
-        // 4.
+        // 1. get the transaction entry and correspond log and LSN
+        TransactionTableEntry transactionEntry = transactionTable.get(transNum);
+        assert(transactionEntry != null);
 
-        return -1L;
+        // 2. check the transaction's status, if is abort, should roll back
+        // until to 0 LSN
+        Transaction transx = transactionEntry.transaction;
+        if (transx.getStatus() == Transaction.Status.ABORTING
+                || transx.getStatus() == Transaction.Status.RECOVERY_ABORTING) {
+            this.rollbackToLSN(transNum, 0L);
+        }
+
+        // 3. build a new end record and append log, and update last LSN
+        long prevLSN = transactionEntry.lastLSN;
+        LogRecord record = new EndTransactionLogRecord(transNum, prevLSN);
+
+        long LSN = logManager.appendToLog(record);
+
+        transactionEntry.lastLSN = LSN;
+
+        // 4. update the status to complete
+        transx.setStatus(Transaction.Status.COMPLETE);
+
+        // 5. the transaction should be removed from transaction table
+        transactionTable.remove(transNum);
+
+        // 6. flush the log to disk and return the log's LSN
+        logManager.flushToLSN(LSN);
+        return LSN;
     }
 
     /**
