@@ -193,7 +193,7 @@ public class ARIESRecoveryManager implements RecoveryManager {
         transactionTable.remove(transNum);
 
         // 6. flush the log to disk and return the log's LSN
-        logManager.flushToLSN(LSN);
+        //logManager.flushToLSN(LSN);
         return LSN;
     }
 
@@ -222,25 +222,33 @@ public class ARIESRecoveryManager implements RecoveryManager {
         // back from the next record that hasn't yet been undone.
         long currentLSN = lastRecord.getUndoNextLSN().orElse(lastRecordLSN);
         // TODO(proj5) implement the rollback logic described above
+        System.out.println("=== 🐞 开始 Rollback，事务: " + transNum + ", 起始 currentLSN: " + currentLSN);
+
         // while loop until to a LSN(not including)
         while (currentLSN > LSN) {
             // 1. check current log is undoable or not
             LogRecord currentLog = logManager.fetchLogRecord(currentLSN);
-            if (!currentLog.isUndoable()) {
-                currentLSN = currentLog.getPrevLSN().orElse(-1L);
-                continue;
+            System.out.println("正在处理 LSN: " + currentLSN + ", 类型: " + currentLog.type
+                    + ", 是否可撤销: " + currentLog.isUndoable());
+
+            if (currentLog.isUndoable()) {
+                // 2. if undoable, get CLR by calling undo on the record
+                LogRecord clr = currentLog.undo(transactionEntry.lastLSN);
+                // 3. append the CLR
+                // 4. update transaction table's lastLSN
+                long crlLSN = logManager.appendToLog(clr);
+                transactionEntry.lastLSN = crlLSN;
+
+                System.out.println(" -> 成功生成 CLR，新 CLR LSN: " + crlLSN);
+
+                // 5.call redo on the CLR to perform the undo
+                clr.redo(this, diskSpaceManager, bufferManager);
             }
-            // 2. if undoable, get CLR by calling undo on the record
-            LogRecord clr = currentLog.undo(transactionEntry.lastLSN);
-            // 3. append the CLR
-            // 4. update transaction table's lastLSN
-            transactionEntry.lastLSN = logManager.appendToLog(clr);
-            // 5.call redo on the CLR to perform the undo
-            clr.redo(this, diskSpaceManager, bufferManager);
-
             currentLSN = currentLog.getUndoNextLSN().orElse(currentLog.getPrevLSN().orElse(-1L));
-        }
 
+            System.out.println(" -> 下一步的 currentLSN: " + currentLSN);
+        }
+        System.out.println("=== 🐞 Rollback 结束 ===");
     }
 
     /**
@@ -291,7 +299,33 @@ public class ARIESRecoveryManager implements RecoveryManager {
         assert (before.length == after.length);
         assert (before.length <= BufferManager.EFFECTIVE_PAGE_SIZE / 2);
         // TODO(proj5): implement
-        return -1L;
+        // 1. get transaction entry
+        TransactionTableEntry transactionEntry = transactionTable.get(transNum);
+        assert (transactionEntry != null);
+
+        // 2. build a new logPageWrite log, append to logs, update transaction table's
+        // lastLSN
+        long prevLSN = transactionEntry.lastLSN;
+        LogRecord record = new UpdatePageLogRecord(transNum, pageNum, prevLSN, pageOffset, before, after);
+
+        long LSN = logManager.appendToLog(record);
+
+        transactionEntry.lastLSN = LSN;
+
+        // 3. update page's pageLSN(the LSN of the log we just build)
+        // first get the page
+        Page page = bufferManager.fetchPage(new DummyLockContext(), pageNum);
+        // then set the pageLSN
+        try {
+            page.setPageLSN(LSN);
+        } finally {
+            page.unpin();
+        }
+
+        // 4. update DPT
+        dirtyPage(pageNum, LSN);
+
+        return LSN;
     }
 
     /**
