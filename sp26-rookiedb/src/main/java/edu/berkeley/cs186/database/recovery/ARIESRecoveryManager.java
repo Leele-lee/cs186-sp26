@@ -704,7 +704,168 @@ public class ARIESRecoveryManager implements RecoveryManager {
         // Set of transactions that have completed
         Set<Long> endedTransactions = new HashSet<>();
         // TODO(proj5): implement
-        return;
+        Iterator<LogRecord> iter = logManager.scanFrom(LSN);
+        while (iter.hasNext()) {
+            LogRecord currRecord = iter.next();
+
+            // ==============================================
+            // 1. If the log record is for a transaction operation (getTransNum is present)
+            // 事务操作通用逻辑 (有 transNum 的记录)
+            // - update the transaction table
+            // =====================================================
+            if (currRecord.getTransNum().isPresent()) {
+                long transNum = currRecord.getTransNum().get();
+                // if the transx not in tranx table, build a new transx and add it to tranx table
+                if (!transactionTable.containsKey(transNum)) {
+                    Transaction transx = newTransaction.apply(transNum);
+                    startTransaction(transx);
+                }
+                // update lastLSN in transx table
+                TransactionTableEntry entry = transactionTable.get(transNum);
+                entry.lastLSN = currRecord.getLSN();
+            }
+
+            // =========================================================================
+            // 2. If the log record is page-related (getPageNum is present), update the dpt
+            // 页面操作通用逻辑 (有 pageNum 的记录)
+            //  - update/undoupdate page will dirty pages -> 要加入/更新 DPT
+            //  - free/undoalloc page always flush changes to disk -> 说明页变干净了，从 DPT 中移除
+            //  - no action needed for alloc/undofree page -> 不需要对 DPT 做操作
+            // =============================================================================
+            if (currRecord.getPageNum().isPresent()) {
+                long pageNum = currRecord.getPageNum().get();
+                long recLSN = currRecord.getLSN();
+
+                if (currRecord instanceof UpdatePageLogRecord
+                        || currRecord instanceof UndoUpdatePageLogRecord) {
+                    dirtyPage(pageNum, recLSN);
+                } else if (currRecord instanceof FreePageLogRecord
+                        || currRecord instanceof UndoAllocPageLogRecord) {
+                    dirtyPageTable.remove(pageNum);
+                }
+                // don't do anything for alloc and undofree page
+            }
+
+            // =========================================================================
+            // 3. If the log record is for a change in transaction status:
+            // 事务状态变更逻辑 (Commit / Abort / End)
+            // - update transaction status to COMMITTING/RECOVERY_ABORTING/COMPLETE
+            // - update the transaction table
+            // - if END_TRANSACTION: clean up transaction (Transaction#cleanup), remove
+            //   from txn table, and add to endedTransactions
+            // =========================================================================
+            if (currRecord instanceof CommitTransactionLogRecord) {
+                long transNum = currRecord.getTransNum().get();
+                // we already update lastLSN in section 1, we only need to update status here
+                transactionTable.get(transNum).transaction.setStatus(Transaction.Status.COMMITTING);
+
+            } else if (currRecord instanceof AbortTransactionLogRecord) {
+                long transNum = currRecord.getTransNum().get();
+                // we already update lastLSN in section 1, we only need to update status here
+                transactionTable.get(transNum).transaction.setStatus(Transaction.Status.RECOVERY_ABORTING);
+
+            } else if (currRecord instanceof EndTransactionLogRecord) {
+                long transNum = currRecord.getTransNum().get();
+                TransactionTableEntry entry = transactionTable.get(transNum);
+
+                //  clean up transaction (Transaction#cleanup), remove
+                //  from txn table, and add to endedTransactions
+                entry.transaction.cleanup();
+                entry.transaction.setStatus(Transaction.Status.COMPLETE);
+                transactionTable.remove(transNum);
+                endedTransactions.add(transNum);
+            }
+
+            // =========================================================================
+            // If the log record is an checkPoint record:
+            // 检查点记录 (Checkpoint Records)
+            // if begin checkPoint, don't do anything
+            // if end checkPoint:
+            // =========================================================================
+            if (currRecord instanceof EndCheckpointLogRecord) {
+                Map<Long, Long> dptFromCkprecord = currRecord.getDirtyPageTable();
+                Map<Long, Pair<Transaction.Status, Long>> transxTable = currRecord.getTransactionTable();
+
+                // deal with DPT
+                for (Map.Entry<Long, Long> entry : dptFromCkprecord.entrySet()) {
+                    long pageNum = entry.getKey();
+                    long recLSN = entry.getValue();
+
+                    dirtyPageTable.put(pageNum, recLSN);
+                }
+                // deal with transx table
+                for (Map.Entry<Long, Pair<Transaction.Status, Long>> entry : transxTable.entrySet()) {
+                    //  - Copy all entries of checkpoint DPT (replace existing entries if any)
+                    long transNum = entry.getKey();
+                    //  - Skip txn table entries for transactions that have already ended
+                    if (endedTransactions.contains(transNum)) {
+                        continue;
+                    }
+
+                    //  - Add to transaction table if not already present
+                    if (!transactionTable.containsKey(transNum)) {
+                        Transaction newTransx = newTransaction.apply(transNum);
+                        startTransaction(newTransx);
+                    }
+
+                    long lastLSN = entry.getValue().getSecond();
+                    Transaction.Status status = entry.getValue().getFirst();
+
+                    TransactionTableEntry transactionTableEntry = transactionTable.get(transNum);
+                    Transaction transx = transactionTableEntry.transaction;
+
+                    //  - Update lastLSN to be the larger of the existing entry's (if any) and
+                    //    the checkpoint's
+                    transactionTableEntry.lastLSN = Math.max(transactionTableEntry.lastLSN, lastLSN);
+
+                    //  - The status's in the transaction table should be updated if it is possible
+                    //    to transition from the status in the table to the status in the
+                    //    checkpoint. For example, running -> aborting is a possible transition,
+                    //    but aborting -> running is not.
+                    // Transactions will always advance through states in one of two ways:
+                    //  - running -> committing -> complete
+                    //  - running -> aborting -> complete
+                    if (transx.getStatus() == Transaction.Status.RUNNING) {
+                        // only update when status are advanced than in transx table
+                        if (status == Transaction.Status.ABORTING) {
+                            transx.setStatus(Transaction.Status.RECOVERY_ABORTING);
+                        } else {
+                            transx.setStatus(status);
+                        }
+                    }
+                }
+            }
+        }
+        // After all records in the log are processed, for each ttable entry:
+        //  - if COMMITTING: clean up the transaction, change status to COMPLETE,
+        //    remove from the ttable, and append an end record
+        //  - if RUNNING: change status to RECOVERY_ABORTING, and append an abort
+        //    record
+        //  - if RECOVERY_ABORTING: no action needed
+        List<Long> transNums = new ArrayList<>(transactionTable.keySet());
+        for (long transNum : transNums) {
+            TransactionTableEntry entry = transactionTable.get(transNum);
+            Transaction transx = entry.transaction;
+
+            if (transx.getStatus() == Transaction.Status.COMMITTING) {
+                transx.cleanup();
+                transx.setStatus(Transaction.Status.COMPLETE);
+                transactionTable.remove(transNum);
+
+                // build end log and append it
+                long prevLSN = entry.lastLSN;
+                LogRecord endRecord = new EndTransactionLogRecord(transNum, prevLSN);
+                entry.lastLSN = logManager.appendToLog(endRecord);
+
+            } else if (transx.getStatus() == Transaction.Status.RUNNING) {
+                transx.setStatus(Transaction.Status.RECOVERY_ABORTING);
+
+                // build a abort log and append
+                long prevLSN = entry.lastLSN;
+                LogRecord abortRecord = new AbortTransactionLogRecord(transNum, prevLSN);
+                entry.lastLSN = logManager.appendToLog(abortRecord);
+            }
+        }
     }
 
     /**
