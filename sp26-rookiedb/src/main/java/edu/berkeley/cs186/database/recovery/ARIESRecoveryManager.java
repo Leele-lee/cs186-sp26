@@ -528,6 +528,51 @@ public class ARIESRecoveryManager implements RecoveryManager {
         Map<Long, Pair<Transaction.Status, Long>> chkptTxnTable = new HashMap<>();
 
         // TODO(proj5): generate end checkpoint record(s) for DPT and transaction table
+        // the hard part is repack the end checkpoint records when DPT and transaction table
+        // has too many entries, we first put all DPT, if has more room then put transaction table
+        // if not enough room, we make a new end checkpoint record until we contained all DPT and
+        // transaction table
+
+        // 1. first put DPT to chkptDPT
+        for (Map.Entry<Long, Long> entry : dirtyPageTable.entrySet()) {
+            // 2. if after add this entry, can not fit in one record
+            chkptDPT.put(entry.getKey(), entry.getValue());
+            if (!EndCheckpointLogRecord.fitsInOneRecord(chkptDPT.size(), chkptTxnTable.size())) {
+                // we remove this DPT entry, build a new end checkPoint record and append this full load end checkpoint record
+                chkptDPT.remove(entry.getKey());
+                LogRecord fullEndRecord = new EndCheckpointLogRecord(chkptDPT, chkptTxnTable);
+                logManager.appendToLog(fullEndRecord);
+
+                // after append old full record, we clear chkptDPT and chkptTxnTable, put this DPT entry to cleaned chkptDPT
+                chkptDPT.clear();
+                chkptTxnTable.clear();
+
+                chkptDPT.put(entry.getKey(), entry.getValue());
+            }
+            // 3. if after add this DPT log entry can fit, we continue loop
+        }
+        // 4. the step for add transaction table is same as the step for DPT
+        for (Map.Entry<Long, TransactionTableEntry> entry : transactionTable.entrySet()) {
+            Long key = entry.getKey();
+
+            TransactionTableEntry transactionTableEntry = entry.getValue();
+
+            Transaction.Status status = transactionTableEntry.transaction.getStatus();
+            Long lastLSN = transactionTableEntry.lastLSN;
+            Pair<Transaction.Status, Long> val = new Pair<>(status, lastLSN);
+
+            chkptTxnTable.put(key, val);
+            if (!EndCheckpointLogRecord.fitsInOneRecord(chkptDPT.size(), chkptTxnTable.size())) {
+                chkptTxnTable.remove(key);
+                LogRecord fullEndRecord = new EndCheckpointLogRecord(chkptDPT, chkptTxnTable);
+                logManager.appendToLog(fullEndRecord);
+
+                chkptDPT.clear();
+                chkptTxnTable.clear();
+
+                chkptTxnTable.put(key, val);
+            }
+        }
 
         // Last end checkpoint record
         LogRecord endRecord = new EndCheckpointLogRecord(chkptDPT, chkptTxnTable);
