@@ -192,8 +192,6 @@ public class ARIESRecoveryManager implements RecoveryManager {
         // 5. the transaction should be removed from transaction table
         transactionTable.remove(transNum);
 
-        // 6. flush the log to disk and return the log's LSN
-        //logManager.flushToLSN(LSN);
         return LSN;
     }
 
@@ -501,6 +499,8 @@ public class ARIESRecoveryManager implements RecoveryManager {
         long savepointLSN = transactionEntry.getSavepoint(name);
 
         // TODO(proj5): implement
+        rollbackToLSN(transNum, savepointLSN);
+
         return;
     }
 
