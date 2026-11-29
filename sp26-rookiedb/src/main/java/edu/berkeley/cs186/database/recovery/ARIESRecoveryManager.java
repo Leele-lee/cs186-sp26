@@ -869,7 +869,8 @@ public class ARIESRecoveryManager implements RecoveryManager {
     }
 
     /**
-     * This method performs the redo pass of restart recovery.
+     * This method performs the redo pass of restart recovery. to make buffer
+     * manager looked at the same as before when failed happened
      *
      * First, determine the starting point for REDO from the dirty page table.
      *
@@ -957,7 +958,72 @@ public class ARIESRecoveryManager implements RecoveryManager {
      */
     void restartUndo() {
         // TODO(proj5): implement
-        return;
+        //========================================================================
+        // 1. First, a priority queue is created sorted on lastLSN of all aborting
+        // transactions --- has status Recovery-aborting
+        //========================================================================
+
+        // store pair (lastLSN, transNum) in priorityQueue
+        PriorityQueue<Pair<Long, Long>> pq = new PriorityQueue<>((a, b) -> Long.compare(b.getFirst(), a.getFirst()));
+        // store all transaction in transx table that has Recovery-aborting status to pq
+        for (Map.Entry<Long, TransactionTableEntry> entry : transactionTable.entrySet()) {
+            long transNum = entry.getKey();
+            TransactionTableEntry transxEntry = entry.getValue();
+            if (transxEntry.transaction.getStatus() == Transaction.Status.RECOVERY_ABORTING) {
+                pq.add(new Pair<>(transxEntry.lastLSN, transNum));
+            }
+        }
+
+        // ===================================================================================
+        // 2. Then, always working on the largest LSN in the priority queue until we are done,
+        //   - if the record is undoable, undo it, and append the appropriate CLR
+        //   - replace the entry with a new one, using the undoNextLSN if available,
+        //     if the prevLSN otherwise.
+        //   - if the new LSN is 0, clean up the transaction, set the status to complete,
+        //     and remove from transaction table.
+        // ====================================================================================
+        while (!pq.isEmpty()) {
+            Pair <Long, Long> top = pq.poll();
+
+            long currLSN = top.getFirst();
+            long transNum = top.getSecond();
+            TransactionTableEntry transxEntry = transactionTable.get(transNum);
+
+            LogRecord currRecord = logManager.fetchLogRecord(currLSN);
+            // if the record is undoable, we write the CLR out and undo it,
+            // To actually undo changes, you will need to append the returned CLR and then call redo on it.
+            if (currRecord.isUndoable()) {
+                long prevLSN = transxEntry.lastLSN;
+                LogRecord clr = currRecord.undo(prevLSN);
+
+                // append clr and update lastLSN for this transx
+                transxEntry.lastLSN = logManager.appendToLog(clr);
+
+                // actually undo
+                clr.redo(this, diskSpaceManager, bufferManager);
+            }
+
+            // compute the next Pair<lastLSN, transNum> to add to pq,
+            // bc current transNum's pair has been dealed with, so we need to add new one for this trans
+            long nextLSN = currRecord.getUndoNextLSN().orElse(currRecord.getPrevLSN().orElse(-1L));
+
+            //  if the new LSN is 0 or -1, this transaction is done, we don't need to add tp pq,
+            //  we need clean up the transaction, set the status to complete, end record written
+            //  and remove from transaction table.
+            if (nextLSN <= 0) {
+                transxEntry.transaction.cleanup();
+                transxEntry.transaction.setStatus(Transaction.Status.COMPLETE);
+
+                long prevLSN = transxEntry.lastLSN;
+                LogRecord endRecord = new EndTransactionLogRecord(transNum, prevLSN);
+                transxEntry.lastLSN = logManager.appendToLog(endRecord);
+
+                transactionTable.remove(transNum);
+
+            } else {
+                pq.add(new Pair<>(nextLSN, transNum));
+            }
+        }
     }
 
     /**
