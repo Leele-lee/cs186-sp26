@@ -882,7 +882,64 @@ public class ARIESRecoveryManager implements RecoveryManager {
      */
     void restartRedo() {
         // TODO(proj5): implement
-        return;
+        // ==================================================================
+        // 1. determine the starting point for REDO from the dirty page table.
+        // the redo phase begins at the lowest recLSN in the dirty page table
+        // if not exsit log in DPT, we use beginCheck point LSN
+        //==================================================================
+        // Read master record
+        LogRecord record = logManager.fetchLogRecord(0L);
+        // Type checking
+        assert (record != null && record.getType() == LogType.MASTER);
+        MasterLogRecord masterRecord = (MasterLogRecord) record;
+        // Get start checkpoint LSN
+        long LSN = masterRecord.lastCheckpointLSN;
+        long startRedoLSN = dirtyPageTable.values().stream().min(Long::compare).orElseGet(() -> LSN);
+
+        //========================================================================
+        // 2. Then, scanning from the starting point, if the record is redoable and
+        // =========================================================================
+        Iterator<LogRecord> iter = logManager.scanFrom(LSN);
+        while (iter.hasNext()) {
+            LogRecord currRecord = iter.next();
+
+            if (currRecord.isUndoable()) {
+                // - partition-related (Alloc/Free/UndoAlloc/UndoFree..Part), always redo it
+                if (currRecord.getPartNum().isPresent()) {
+                    currRecord.redo(this, diskSpaceManager, bufferManager);
+                }
+                // - allocates a page (AllocPage/UndoFreePage), always redo it
+                if (currRecord instanceof AllocPageLogRecord || currRecord instanceof UndoFreePageLogRecord) {
+                    currRecord.redo(this, diskSpaceManager, bufferManager);
+                }
+                // - modifies a page (Update/UndoUpdate/Free/UndoAlloc....Page) in
+                //   the dirty page table with LSN >= recLSN, the page is fetched from disk,
+                //   the pageLSN is checked, and the record is redone if needed.
+                if (currRecord instanceof UpdatePageLogRecord || currRecord instanceof UndoUpdatePageLogRecord
+                        || currRecord instanceof UndoAllocPageLogRecord || currRecord instanceof FreePageLogRecord) {
+                    long pageNum = currRecord.getPageNum().get();
+                    // this page not in DPT, not redo
+                    if (!dirtyPageTable.containsKey(pageNum)) {
+                        continue;
+                    }
+                    // this page's LSN less than DPT's recLSN, not redo
+                    if (currRecord.getLSN() < dirtyPageTable.get(pageNum)) {
+                        continue;
+                    }
+
+                    // if the two previous request are satisfied and curr pageLSN bigger than
+                    // flushed page LSN
+                    Page page = bufferManager.fetchPage(new DummyLockContext(), pageNum);
+                    try {
+                        if (currRecord.getLSN() > page.getPageLSN()) {
+                            currRecord.redo(this, diskSpaceManager, bufferManager);
+                        }
+                    } finally {
+                        page.unpin();
+                    }
+                }
+            }
+        }
     }
 
     /**
